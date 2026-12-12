@@ -6,11 +6,13 @@ import {
   Download,
   ExternalLink,
   Eye,
+  FileText,
   Link2,
   MessageCircle,
   MessageSquare,
   RefreshCw,
   Share2,
+  X,
 } from "lucide-react";
 import { copyText, triggerExternalUri } from "../utils/clipboard";
 import {
@@ -36,6 +38,17 @@ export function SetupView({ onToast }: SetupViewProps) {
   const [videoUrl, setVideoUrl] = useState("");
   const [copiedRecently, setCopiedRecently] = useState(false);
   const [preferCustomPanel, setPreferCustomPanel] = useState(false);
+  const [downloadingKey, setDownloadingKey] = useState<"readme" | "zip" | null>(
+    null
+  );
+  const [docsOpen, setDocsOpen] = useState(false);
+  const [docsTab, setDocsTab] = useState<"readme" | "flutter">("readme");
+  const [docsLoading, setDocsLoading] = useState(false);
+  const [docsError, setDocsError] = useState("");
+  const [docsBundle, setDocsBundle] = useState<{
+    readme: string;
+    files: Array<{ path: string; content: string }>;
+  } | null>(null);
 
   const [customBaseInput, setCustomBaseInput] = useState(() => {
     try {
@@ -82,20 +95,144 @@ export function SetupView({ onToast }: SetupViewProps) {
     }
   };
 
-  const handleDownloadStandalone = () => {
+  const triggerBlobDownload = (blob: Blob, filename: string) => {
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    a.style.display = "none";
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    window.setTimeout(() => URL.revokeObjectURL(url), 1500);
+  };
+
+  const loadDocsBundle = async () => {
+    if (docsBundle) return docsBundle;
+    const res = await fetch("/api/docs-bundle", {
+      credentials: "same-origin",
+      cache: "no-store",
+    });
+    const contentType = res.headers.get("content-type") ?? "";
+    if (!res.ok || !contentType.includes("application/json")) {
+      throw new Error("Load failed");
+    }
+    const data = (await res.json()) as {
+      readme: string;
+      files: Array<{ path: string; content: string }>;
+    };
+    setDocsBundle(data);
+    return data;
+  };
+
+  const handleOpenDocsModal = async (
+    initialTab: "readme" | "flutter" = "readme"
+  ) => {
+    setDocsTab(initialTab);
+    setDocsOpen(true);
+    if (docsBundle) return;
+
+    setDocsLoading(true);
+    setDocsError("");
     try {
-      const html = generateStandaloneHtml();
-      const blob = new Blob([html], { type: "text/html;charset=utf-8" });
-      const url = URL.createObjectURL(blob);
+      await loadDocsBundle();
+    } catch {
+      setDocsError("විස්තර ගොනු පූරණය කිරීමේ දෝෂයකි. නැවත උත්සාහ කරන්න.");
+    } finally {
+      setDocsLoading(false);
+    }
+  };
+
+  const handleShareDocs = async () => {
+    try {
+      const bundle = await loadDocsBundle();
+      if (
+        typeof navigator !== "undefined" &&
+        typeof navigator.share === "function"
+      ) {
+        try {
+          await navigator.share({
+            title: "Screen & Camera Share / CamGuard Pro",
+            text: bundle.readme,
+          });
+          return;
+        } catch (err) {
+          if (err instanceof Error && err.name === "AbortError") {
+            return;
+          }
+        }
+      }
+      const copied = await copyText(bundle.readme);
+      onToast(
+        copied
+          ? "App විස්තර Copy කළා — Google Chat හෝ Gemini හි Paste කරන්න!"
+          : "Share කිරීම අසාර්ථකයි"
+      );
+    } catch {
+      onToast("විස්තර පූරණය කිරීම අසාර්ථකයි");
+    }
+  };
+
+  const handleSendToGemini = async () => {
+    try {
+      const bundle = await loadDocsBundle();
+      const copied = await copyText(bundle.readme);
+      onToast(
+        copied
+          ? "විස්තර Copy කළා! දැන් Gemini හි Paste කර Send කරන්න."
+          : "Copy කිරීම අසාර්ථකයි — README බොත්තමෙන් Copy කරන්න"
+      );
       const a = document.createElement("a");
-      a.href = url;
-      a.download = "index.html";
+      a.href = "https://gemini.google.com/app";
+      a.target = "_blank";
+      a.rel = "noopener noreferrer";
       a.style.display = "none";
       document.body.appendChild(a);
       a.click();
       document.body.removeChild(a);
-      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-      onToast("index.html Downloads වෙත save විය — එය Open නොකර Tiiny.host වෙත Upload කරන්න");
+    } catch {
+      onToast("විස්තර පූරණය කිරීම අසාර්ථකයි");
+    }
+  };
+
+  const handleDownloadServerFile = async (
+    key: "readme" | "zip",
+    endpoint: string,
+    filename: string,
+    successToast: string
+  ) => {
+    if (downloadingKey) return;
+    setDownloadingKey(key);
+    try {
+      const res = await fetch(endpoint, {
+        credentials: "same-origin",
+        cache: "no-store",
+      });
+      const contentType = res.headers.get("content-type") ?? "";
+      if (!res.ok || contentType.includes("text/html")) {
+        throw new Error(`HTTP ${res.status}`);
+      }
+      const blob = await res.blob();
+      triggerBlobDownload(blob, filename);
+      onToast(successToast);
+    } catch {
+      onToast(
+        "Direct Download සඳහා මෙම Browser එකෙන් ඉඩ නොමැත — තිරය මත විස්තර විවෘත කරන ලදී"
+      );
+      void handleOpenDocsModal(key === "zip" ? "flutter" : "readme");
+    } finally {
+      setDownloadingKey(null);
+    }
+  };
+
+  const handleDownloadStandalone = () => {
+    try {
+      const html = generateStandaloneHtml();
+      const blob = new Blob([html], { type: "text/html;charset=utf-8" });
+      triggerBlobDownload(blob, "index.html");
+      onToast(
+        "index.html Downloads වෙත save විය — එය Open නොකර Tiiny.host වෙත Upload කරන්න"
+      );
     } catch {
       onToast("ගොනුව බාගත කිරීම අසාර්ථකයි");
     }
@@ -109,6 +246,11 @@ export function SetupView({ onToast }: SetupViewProps) {
     } else {
       onToast("HTML Copy කිරීම අසාර්ථකයි");
     }
+  };
+
+  const handleCopyDocText = async (text: string, label: string) => {
+    const copied = await copyText(text);
+    onToast(copied ? `${label} Copy කළා!` : `${label} Copy කිරීම අසාර්ථකයි`);
   };
 
   const handleRegenerateRoom = () => {
@@ -422,7 +564,7 @@ export function SetupView({ onToast }: SetupViewProps) {
               </div>
             </div>
 
-            <div className="border-t border-white/10 pt-5">
+            <div className="space-y-3 border-t border-white/10 pt-5">
               <a
                 id="openViewerBtn"
                 href={viewerUrl}
@@ -431,10 +573,253 @@ export function SetupView({ onToast }: SetupViewProps) {
                 <Eye className="h-4 w-4 shrink-0" aria-hidden="true" />
                 <span>සජීවීව බලන්න (Open Viewer)</span>
               </a>
+
+              <div className="grid grid-cols-2 gap-2.5">
+                <button
+                  id="downloadReadmeBtn"
+                  type="button"
+                  disabled={downloadingKey !== null}
+                  onClick={() =>
+                    void handleDownloadServerFile(
+                      "readme",
+                      "/api/download/readme",
+                      "README.md",
+                      "README.md Downloads වෙත save විය!"
+                    )
+                  }
+                  className="flex min-h-[44px] cursor-pointer items-center justify-center gap-1.5 rounded-xl border border-white/12 bg-[#0b101d] px-2.5 py-2.5 text-[11px] font-semibold text-slate-200 transition-colors hover:bg-[#1a2338] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-400 disabled:opacity-60 whitespace-nowrap sm:px-3 sm:text-xs"
+                >
+                  <Download className="h-3.5 w-3.5 shrink-0 text-blue-400" aria-hidden="true" />
+                  <span>
+                    {downloadingKey === "readme"
+                      ? "Loading..."
+                      : "README.md (විස්තර)"}
+                  </span>
+                </button>
+
+                <button
+                  id="downloadFlutterZipBtn"
+                  type="button"
+                  disabled={downloadingKey !== null}
+                  onClick={() =>
+                    void handleDownloadServerFile(
+                      "zip",
+                      "/api/download/flutter-zip",
+                      "background_cam_app.zip",
+                      "background_cam_app.zip Downloads වෙත save විය!"
+                    )
+                  }
+                  className="flex min-h-[44px] cursor-pointer items-center justify-center gap-1.5 rounded-xl border border-white/12 bg-[#0b101d] px-2.5 py-2.5 text-[11px] font-semibold text-slate-200 transition-colors hover:bg-[#1a2338] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-400 disabled:opacity-60 whitespace-nowrap sm:px-3 sm:text-xs"
+                >
+                  <Download className="h-3.5 w-3.5 shrink-0 text-emerald-400" aria-hidden="true" />
+                  <span>
+                    {downloadingKey === "zip"
+                      ? "Loading..."
+                      : "Flutter App (.zip)"}
+                  </span>
+                </button>
+              </div>
+
+              <button
+                id="openDocsModalBtn"
+                type="button"
+                onClick={() => void handleOpenDocsModal("readme")}
+                className="flex min-h-[40px] w-full cursor-pointer items-center justify-center gap-1.5 rounded-xl border border-white/10 bg-[#0b101d]/70 px-3 py-2 text-xs font-medium text-slate-300 transition-colors hover:bg-[#1a2338] hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-400"
+              >
+                <FileText className="h-3.5 w-3.5 shrink-0 text-blue-400" aria-hidden="true" />
+                <span>App විස්තර (README) සහ Flutter කේත මෙතනින් බලන්න / Copy කරන්න</span>
+              </button>
+
+              <div className="grid grid-cols-2 gap-2.5">
+                <button
+                  id="shareToAppsBtn"
+                  type="button"
+                  onClick={() => void handleShareDocs()}
+                  className="flex min-h-[40px] cursor-pointer items-center justify-center gap-1.5 rounded-xl border border-blue-400/25 bg-blue-950/35 px-2.5 py-2 text-[11px] font-semibold text-blue-200 transition-colors hover:bg-blue-900/45 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-400 whitespace-nowrap sm:px-3 sm:text-xs"
+                >
+                  <Share2 className="h-3.5 w-3.5 shrink-0 text-blue-400" aria-hidden="true" />
+                  <span>Google Chat / Share</span>
+                </button>
+
+                <button
+                  id="sendToGeminiBtn"
+                  type="button"
+                  onClick={() => void handleSendToGemini()}
+                  className="flex min-h-[40px] cursor-pointer items-center justify-center gap-1.5 rounded-xl border border-indigo-400/25 bg-indigo-950/35 px-2.5 py-2 text-[11px] font-semibold text-indigo-200 transition-colors hover:bg-indigo-900/45 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-400 whitespace-nowrap sm:px-3 sm:text-xs"
+                >
+                  <ExternalLink className="h-3.5 w-3.5 shrink-0 text-indigo-400" aria-hidden="true" />
+                  <span>Copy &amp; Open Gemini</span>
+                </button>
+              </div>
             </div>
           </div>
         </section>
       </div>
+
+      {docsOpen && (
+        <div
+          id="docsModal"
+          role="dialog"
+          aria-modal="true"
+          aria-label="README and Flutter Project Files"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-3 backdrop-blur-sm sm:p-6"
+        >
+          <div className="flex max-h-[90dvh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border border-white/15 bg-[#111827] shadow-2xl">
+            <div className="flex items-center justify-between border-b border-white/10 px-4 py-3 sm:px-5">
+              <div className="flex items-center gap-2">
+                <button
+                  id="tabDocsReadmeBtn"
+                  type="button"
+                  onClick={() => setDocsTab("readme")}
+                  className={`cursor-pointer rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors ${
+                    docsTab === "readme"
+                      ? "bg-blue-600 text-white"
+                      : "bg-slate-800 text-slate-300 hover:bg-slate-700"
+                  }`}
+                >
+                  README.md (විස්තර)
+                </button>
+                <button
+                  id="tabDocsFlutterBtn"
+                  type="button"
+                  onClick={() => setDocsTab("flutter")}
+                  className={`cursor-pointer rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors ${
+                    docsTab === "flutter"
+                      ? "bg-emerald-600 text-white"
+                      : "bg-slate-800 text-slate-300 hover:bg-slate-700"
+                  }`}
+                >
+                  Flutter Files
+                </button>
+              </div>
+              <button
+                id="closeDocsModalBtn"
+                type="button"
+                aria-label="Close"
+                onClick={() => setDocsOpen(false)}
+                className="flex h-9 w-9 cursor-pointer items-center justify-center rounded-lg border border-white/10 bg-slate-800 text-slate-200 hover:bg-slate-700"
+              >
+                <X className="h-4 w-4" aria-hidden="true" />
+              </button>
+            </div>
+
+            <div className="flex-1 overflow-y-auto p-4 sm:p-5">
+              {docsLoading && (
+                <p className="py-8 text-center text-xs text-slate-400">
+                  විස්තර පූරණය වෙමින් පවතී...
+                </p>
+              )}
+
+              {!docsLoading && docsError && (
+                <div className="rounded-xl border border-red-400/30 bg-red-950/40 p-4 text-center text-xs text-red-200">
+                  {docsError}
+                </div>
+              )}
+
+              {!docsLoading && !docsError && docsBundle && docsTab === "readme" && (
+                <div className="space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-mono text-xs font-semibold text-blue-300">
+                      README.md
+                    </span>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        id="copyReadmeTextBtn"
+                        type="button"
+                        onClick={() =>
+                          void handleCopyDocText(docsBundle.readme, "README.md")
+                        }
+                        className="inline-flex min-h-[36px] cursor-pointer items-center gap-1.5 rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-700"
+                      >
+                        <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>Copy README</span>
+                      </button>
+                      <button
+                        id="shareReadmeModalBtn"
+                        type="button"
+                        onClick={() => void handleShareDocs()}
+                        className="inline-flex min-h-[36px] cursor-pointer items-center gap-1.5 rounded-lg border border-blue-400/30 bg-blue-950/60 px-3 py-1.5 text-xs font-semibold text-blue-200 hover:bg-blue-900/60"
+                      >
+                        <Share2 className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>Share</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void handleDownloadServerFile(
+                            "readme",
+                            "/api/download/readme",
+                            "README.md",
+                            "README.md Downloads වෙත save විය!"
+                          )
+                        }
+                        className="inline-flex min-h-[36px] cursor-pointer items-center gap-1.5 rounded-lg border border-white/15 bg-slate-800 px-3 py-1.5 text-xs font-semibold text-slate-200 hover:bg-slate-700"
+                      >
+                        <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>Download</span>
+                      </button>
+                    </div>
+                  </div>
+                  <pre className="max-h-[58dvh] overflow-auto rounded-xl border border-white/10 bg-[#070b14] p-3.5 font-mono text-[11.5px] leading-relaxed whitespace-pre-wrap text-slate-200">
+                    {docsBundle.readme}
+                  </pre>
+                </div>
+              )}
+
+              {!docsLoading && !docsError && docsBundle && docsTab === "flutter" && (
+                <div className="space-y-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-400/25 bg-emerald-950/30 px-3.5 py-2.5">
+                    <span className="text-xs font-medium text-emerald-200">
+                      background_cam_app ({docsBundle.files.length} files)
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void handleDownloadServerFile(
+                          "zip",
+                          "/api/download/flutter-zip",
+                          "background_cam_app.zip",
+                          "background_cam_app.zip Downloads වෙත save විය!"
+                        )
+                      }
+                      className="inline-flex min-h-[34px] cursor-pointer items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1 text-xs font-semibold text-white hover:bg-emerald-700"
+                    >
+                      <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>Download .zip</span>
+                    </button>
+                  </div>
+
+                  {docsBundle.files.map((file) => (
+                    <div
+                      key={file.path}
+                      className="rounded-xl border border-white/10 bg-[#070b14] p-3"
+                    >
+                      <div className="mb-2 flex items-center justify-between gap-2">
+                        <code className="truncate font-mono text-[11px] font-semibold text-emerald-300">
+                          {file.path}
+                        </code>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void handleCopyDocText(file.content, file.path)
+                          }
+                          className="inline-flex min-h-[30px] shrink-0 cursor-pointer items-center gap-1 rounded-md border border-white/12 bg-slate-800 px-2.5 py-1 text-[11px] font-semibold text-slate-200 hover:bg-slate-700"
+                        >
+                          <Copy className="h-3 w-3" aria-hidden="true" />
+                          <span>Copy</span>
+                        </button>
+                      </div>
+                      <pre className="max-h-48 overflow-auto font-mono text-[11px] leading-relaxed whitespace-pre text-slate-300">
+                        {file.content}
+                      </pre>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
     </main>
   );
 }

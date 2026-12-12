@@ -2,6 +2,7 @@ import express, { type Request, type Response } from "express";
 import fs from "fs";
 import path from "path";
 import { fileURLToPath } from "url";
+import { buildStoredZip, type ZipEntryInput } from "./src/utils/zipArchive.ts";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -101,6 +102,99 @@ async function startServer() {
 
   app.get("/api/health", (_req, res) => {
     res.json({ ok: true });
+  });
+
+  app.get("/api/download/readme", (_req, res) => {
+    const readmePath = path.resolve(__dirname, "README.md");
+    if (!fs.existsSync(readmePath)) {
+      res.status(404).json({ error: "README.md not found" });
+      return;
+    }
+    const content = fs.readFileSync(readmePath);
+    res.setHeader("Content-Type", "text/markdown; charset=utf-8");
+    res.setHeader("Content-Disposition", 'attachment; filename="README.md"');
+    res.setHeader("Cache-Control", "no-store");
+    res.send(content);
+  });
+
+  app.get("/api/download/flutter-zip", (_req, res) => {
+    const flutterDir = path.resolve(__dirname, "background_cam_app");
+    if (!fs.existsSync(flutterDir)) {
+      res.status(404).json({ error: "background_cam_app not found" });
+      return;
+    }
+
+    const entries: ZipEntryInput[] = [];
+    const readmePath = path.resolve(__dirname, "README.md");
+    if (fs.existsSync(readmePath)) {
+      entries.push({
+        name: "README.md",
+        data: new Uint8Array(fs.readFileSync(readmePath)),
+      });
+    }
+
+    const ignoredDirs = new Set(["build", ".dart_tool", ".gradle", ".idea"]);
+    const walkDir = (dir: string, prefix: string) => {
+      const dirents = fs.readdirSync(dir, { withFileTypes: true });
+      dirents.sort((a, b) => a.name.localeCompare(b.name));
+      for (const dirent of dirents) {
+        if (dirent.isDirectory()) {
+          if (ignoredDirs.has(dirent.name)) continue;
+          walkDir(path.join(dir, dirent.name), `${prefix}/${dirent.name}`);
+        } else if (dirent.isFile()) {
+          entries.push({
+            name: `${prefix}/${dirent.name}`,
+            data: new Uint8Array(fs.readFileSync(path.join(dir, dirent.name))),
+          });
+        }
+      }
+    };
+
+    walkDir(flutterDir, "background_cam_app");
+    const zipBytes = buildStoredZip(entries);
+    res.setHeader("Content-Type", "application/zip");
+    res.setHeader(
+      "Content-Disposition",
+      'attachment; filename="background_cam_app.zip"'
+    );
+    res.setHeader("Cache-Control", "no-store");
+    res.send(Buffer.from(zipBytes));
+  });
+
+  app.get("/api/docs-bundle", (_req, res) => {
+    const readmePath = path.resolve(__dirname, "README.md");
+    const readme = fs.existsSync(readmePath)
+      ? fs.readFileSync(readmePath, "utf-8")
+      : "";
+
+    const flutterDir = path.resolve(__dirname, "background_cam_app");
+    const files: Array<{ path: string; content: string }> = [];
+    const ignoredDirs = new Set(["build", ".dart_tool", ".gradle", ".idea"]);
+    const allowedExts = new Set([".yaml", ".xml", ".dart", ".gradle", ".properties", ".kt"]);
+
+    if (fs.existsSync(flutterDir)) {
+      const walkText = (dir: string, prefix: string) => {
+        const dirents = fs.readdirSync(dir, { withFileTypes: true });
+        dirents.sort((a, b) => a.name.localeCompare(b.name));
+        for (const dirent of dirents) {
+          if (dirent.isDirectory()) {
+            if (ignoredDirs.has(dirent.name)) continue;
+            walkText(path.join(dir, dirent.name), `${prefix}/${dirent.name}`);
+          } else if (dirent.isFile()) {
+            const ext = path.extname(dirent.name).toLowerCase();
+            if (!allowedExts.has(ext)) continue;
+            files.push({
+              path: `${prefix}/${dirent.name}`,
+              content: fs.readFileSync(path.join(dir, dirent.name), "utf-8"),
+            });
+          }
+        }
+      };
+      walkText(flutterDir, "background_cam_app");
+    }
+
+    res.setHeader("Cache-Control", "no-store");
+    res.json({ readme, files });
   });
 
   app.get("/api/relay/:roomId/host-events", (req: Request, res: Response) => {
